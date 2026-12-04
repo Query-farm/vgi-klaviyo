@@ -2,6 +2,7 @@
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 TOKEN = os.environ.get('MOCK_API_TOKEN', 'test-token')
@@ -104,7 +105,17 @@ class Handler(BaseHTTPRequestHandler):
             else: self.send(404, {})
         except (KeyError, AssertionError, ValueError, TypeError): self.send(400, {})
 
+
+
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    """Fixture servers need no reverse-DNS lookup during HTTPServer.server_bind."""
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name = 'localhost'
+        self.server_port = self.server_address[1]
+
+
 if __name__ == '__main__':
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server = LoopbackHTTPServer(('127.0.0.1', 0), Handler)
     print(f'PORT:{server.server_port}', flush=True)
     server.serve_forever()
