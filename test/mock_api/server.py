@@ -1,127 +1,110 @@
-#!/usr/bin/env python3
-# managed-by: vgi-starters (edit upstream in shared/, then run tools/render.py)
-"""A tiny, dependency-free paginated JSON API used by the tests.
-
-``fetch_items`` (the example REST table function) is tested against this
-server, so the suite stays deterministic and runs offline.
-
-Endpoints
----------
-``GET /items?page=<n>&page_size=<m>``
-    Returns ``{"items": [...], "next_page": <n+1 or null>}`` over a fixed set
-    of 25 items.
-``GET /health``
-    Returns ``{"status": "ok"}``.
-
-Behaviour switches
-------------------
-* ``MOCK_API_TOKEN`` env var: if set, every ``/items`` request must send
-  ``Authorization: Bearer <token>`` or it gets a 401.
-* ``MOCK_API_FLAKY=1`` env var (or ``?flaky=1``): the first request for each
-  page returns ``429`` with ``Retry-After: 0``, exercising the client's retry
-  path.
-
-Usage::
-
-    python3 test/mock_api/server.py            # prints PORT:<n> once listening
-    python3 test/mock_api/server.py --port 8765
-"""
-
-from __future__ import annotations
-
-import argparse
-import contextlib
+"""Offline Klaviyo JSON:API fixture with strict request validation."""
 import json
 import os
-import sys
-import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
-CATEGORIES = ("hardware", "software", "service")
-
-ITEMS = [
-    {
-        "id": i,
-        "name": f"item-{i:02d}",
-        "category": CATEGORIES[i % 3],
-        "price": round(1.5 * i, 2),
-    }
-    for i in range(1, 26)
-]
-
-_flaky_seen: set[tuple[int, int]] = set()
-_flaky_lock = threading.Lock()
-
+TOKEN = os.environ.get('MOCK_API_TOKEN', 'test-token')
+FLAKY = os.environ.get('MOCK_API_FLAKY') == '1'
+SEEN = set()
+PROFILES = [{'type': 'profile', 'id': f'p{i}', 'attributes': {
+    'email': f'customer-{i}@example.invalid' if i != 3 else None,
+    'external_id': f'square-customer-{i}', 'created': '2026-01-01T00:00:00Z',
+    'updated': '2026-02-01T12:00:00Z', 'properties': {'loyalty': i}}} for i in range(1, 6)]
 
 class Handler(BaseHTTPRequestHandler):
-    """Serve ``/items`` pages and ``/health``."""
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
-        """Log to stderr only, so stdout carries nothing except the ``PORT:`` line."""
-        sys.stderr.write("mock_api: " + (format % args) + "\n")
-
-    def _send(self, status: int, body: object, headers: dict[str, str] | None = None) -> None:
-        payload = json.dumps(body).encode()
+    def log_message(self, *_): pass
+    def send(self, status, body=None, headers=None):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
+        self.send_header('Content-Type', 'application/vnd.api+json')
+        for k, v in (headers or {}).items(): self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(payload)
-
-    def do_GET(self) -> None:
-        """Handle GET requests."""
-        url = urlparse(self.path)
-        if url.path == "/health":
-            self._send(200, {"status": "ok"})
-            return
-        if url.path != "/items":
-            self._send(404, {"error": "not found"})
-            return
-
-        token = os.environ.get("MOCK_API_TOKEN")
-        if token and self.headers.get("Authorization") != f"Bearer {token}":
-            self._send(401, {"error": "missing or invalid bearer token"})
-            return
-
-        query = parse_qs(url.query)
+        if body is not None: self.wfile.write(json.dumps(body).encode())
+    def auth(self):
+        if self.headers.get('Authorization') != 'Klaviyo-API-Key ' + TOKEN:
+            self.send(401, {'errors': [{'detail': 'invalid key'}]}); return False
+        if self.headers.get('revision') != '2026-10-15':
+            self.send(400, {'errors': [{'detail': 'revision required'}]}); return False
+        return True
+    def do_GET(self):
+        if not self.auth(): return
+        url = urlparse(self.path); params = parse_qs(url.query)
+        path = url.path.rstrip('/')
+        if FLAKY and self.path not in SEEN:
+            SEEN.add(self.path); self.send(429, {}, {'Retry-After': '0'}); return
+        kind = path.split('/')[2] if path.startswith('/api/') else ''
+        allowed = {'filter', 'page[cursor]'}
+        if kind not in ['accounts', 'metrics']: allowed.add('page[size]')
+        if kind == 'accounts': allowed = set()
+        if not set(params).issubset(allowed): self.send(400, {}); return
+        filt = params.get('filter', [''])[0]
+        size = int(params.get('page[size]', ['2'])[0]); cursor = int(params.get('page[cursor]', ['0'])[0])
+        maximum = 10 if kind in ['lists', 'segments'] and not path.endswith('/profiles') else 50 if kind == 'flows' else 100
+        if size > maximum: self.send(400, {}); return
+        if kind == 'campaigns' and 'messages.channel' in filt:
+            self.send(400, {}); return
+        if kind == 'profiles' or path.endswith('/profiles'):
+            data = PROFILES
+        elif kind == 'events':
+            data = [{'type': 'event', 'id': 'e1', 'attributes': {'datetime': '2026-01-02T03:04:05Z', 'event_properties': {'order_id': 'order-1'}}, 'relationships': {'profile': {'data': {'id': 'p1'}}, 'metric': {'data': {'id': 'm1'}}}}]
+        elif kind == 'accounts':
+            data = [{'id': 'a1', 'attributes': {'contact_information': {'organization_name': 'Fixture Store'}}}]
+        elif path.endswith('/import-errors'):
+            data = [{'type': 'import-error', 'id': f'err-{i}', 'attributes': {'code': 'invalid', 'title': 'Invalid input', 'detail': 'Invalid email', 'source': {'pointer': '/email'}, 'original_payload': {'email': 'invalid'}}} for i in range(1,4)]
+        elif kind == 'profile-bulk-import-jobs':
+            data = [{'id': 'job-1', 'attributes': {'status': 'completed', 'created_at': '2026-01-01T00:00:00Z', 'completed_at': '2026-01-01T00:01:00Z'}}]
+            if path != '/api/profile-bulk-import-jobs':
+                if params: self.send(400, {}); return
+                self.send(200, {'data': data[0]}); return
+        elif kind in ['metrics', 'lists', 'segments', 'flows', 'campaigns']:
+            data = [{'id': f'{kind}-{i}', 'attributes': {'name': f'{kind} {i}', 'status': 'draft', 'created': '2026-01-01T00:00:00Z', 'updated': '2026-01-02T00:00:00Z', 'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}} for i in range(1, 4)]
+        else: self.send(404, {}); return
+        if kind == 'campaigns':
+            for row in data:
+                row['attributes'] = {'definition': {'name': row['attributes']['name'], 'builder': 'canvas'}, 'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}
+        if filt == 'fixture_empty': data = []
+        next_url = None
+        if cursor + size < len(data):
+            params['page[cursor]'] = [str(cursor + size)]
+            next_url = f'http://127.0.0.1:{self.server.server_port}{url.path}?' + urlencode(params, doseq=True)
+        if filt == 'fixture_cross_origin': next_url = 'https://untrusted.invalid/api/profiles/'
+        if filt == 'fixture_repeat': next_url = f'http://127.0.0.1:{self.server.server_port}{self.path}'
+        if filt == 'fixture_empty_page' and cursor == 0:
+            params['page[cursor]'] = ['1']
+            next_url = f'http://127.0.0.1:{self.server.server_port}{url.path}?' + urlencode(params, doseq=True)
+            page = []
+        else: page = data[cursor:cursor+size]
+        self.send(200, {'data': page, 'links': {'next': next_url}})
+    def do_POST(self):
+        if not self.auth(): return
+        path = urlparse(self.path).path.rstrip('/')
         try:
-            page = int(query.get("page", ["1"])[0])
-            page_size = int(query.get("page_size", ["10"])[0])
-        except ValueError:
-            self._send(400, {"error": "page and page_size must be integers"})
-            return
-        if page < 1 or not 1 <= page_size <= 1000:
-            self._send(400, {"error": "page must be >= 1 and page_size in [1, 1000]"})
-            return
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            d = body['data']; a = d['attributes']
+            if path == '/api/profile-bulk-import-jobs':
+                assert d['type'] == 'profile-bulk-import-job'
+                rows = a['profiles']['data']
+                assert 0 < len(rows) <= 1000
+                assert all(p['type'] == 'profile' and 'subscriptions' not in p.get('attributes', {}) for p in rows)
+                self.send(202, {'data': {'id': f'job-{len(rows)}', 'type': d['type'], 'attributes': {'status': 'queued'}}})
+            elif path == '/api/event-bulk-create-jobs':
+                assert d['type'] == 'event-bulk-create-job'
+                groups = a['events-bulk-create']['data']
+                count = 0
+                for group in groups:
+                    assert group['type'] == 'event-bulk-create'
+                    assert group['attributes']['profile']['data']['type'] == 'profile'
+                    for event in group['attributes']['events']['data']:
+                        e = event['attributes']; count += 1
+                        assert event['type'] == 'event' and 'profile' not in e
+                        assert e['unique_id'] and e['time'] and isinstance(e['properties'], dict)
+                        assert e['metric']['data']['type'] == 'metric'
+                assert 0 < count <= 1000
+                self.send(202)
+            else: self.send(404, {})
+        except (KeyError, AssertionError, ValueError, TypeError): self.send(400, {})
 
-        if os.environ.get("MOCK_API_FLAKY") == "1" or query.get("flaky", ["0"])[0] == "1":
-            with _flaky_lock:
-                key = (page, page_size)
-                if key not in _flaky_seen:
-                    _flaky_seen.add(key)
-                    self._send(429, {"error": "slow down"}, {"Retry-After": "0"})
-                    return
-
-        start = (page - 1) * page_size
-        chunk = ITEMS[start : start + page_size]
-        next_page = page + 1 if start + page_size < len(ITEMS) else None
-        self._send(200, {"items": chunk, "next_page": next_page})
-
-
-def main() -> None:
-    """Start the server and print ``PORT:<n>`` once it is listening."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=0)
-    args = parser.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"PORT:{server.server_address[1]}", flush=True)
-    with contextlib.suppress(KeyboardInterrupt):
-        server.serve_forever()
-
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    print(f'PORT:{server.server_port}', flush=True)
+    server.serve_forever()

@@ -1,16 +1,32 @@
-# Private graders for the public vgi.agent_test_tasks in the worker's catalog metadata.
-# `vgi-lint lint --ai` runs an agent on each prompt and grades it with check_sql.
-# See https://github.com/Query-farm/vgi-lint-check (VGI920).
+# Read tasks require a configured test-account secret; validation tasks never submit.
 tasks:
-  - name: formal_greeting
-    reference_sql: SELECT starter.main.greet('Grace', 'formal') AS greeting
-  - name: sum_of_squares
-    reference_sql: SELECT sum(squared) AS total FROM starter.main.sequence_table(10)
-  - name: stepped_sequence
-    reference_sql: SELECT n FROM starter.main.sequence_table(4, step := 5) ORDER BY n
-  # Reads the public demo API (https://vgi-starter-api.query-farm.services/v1).
-  - name: items_per_category
-    check_sql: >-
-      SELECT count(*) = 3 AND sum(items) = 25
-      FROM (SELECT category, count(*) AS items
-            FROM starter.main.fetch_items('https://vgi-starter-api.query-farm.services/v1') GROUP BY category)
+  - name: inspect_import_errors
+    reference_sql: SELECT id, code, source_pointer FROM klaviyo.main.profile_import_errors('example-id') ORDER BY id
+  - name: count_profiles
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.profiles()
+  - name: count_events
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.events()
+  - name: count_metrics
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.metrics()
+  - name: count_lists
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.lists()
+  - name: count_segments
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.segments()
+  - name: count_flows
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.flows()
+  - name: count_campaigns
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.campaigns()
+  - name: count_accounts
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.accounts()
+  - name: count_profile_import_jobs
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.profile_import_jobs()
+  - name: count_profiles_in_list
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.profiles_in_list('example-id')
+  - name: count_profiles_in_segment
+    reference_sql: SELECT count(*) AS total FROM klaviyo.main.profiles_in_segment('example-id')
+  - name: validate_profile
+    reference_sql: >-
+      SELECT status, submitted_rows FROM klaviyo.main.import_profiles((SELECT '{"type":"profile","attributes":{"external_id":"example-customer"}}' AS payload)) ORDER BY status
+  - name: validate_event
+    reference_sql: >-
+      SELECT status, submitted_rows FROM klaviyo.main.submit_events((SELECT '{"type":"event","attributes":{"profile":{"data":{"type":"profile","attributes":{"external_id":"example-customer"}}},"metric":{"data":{"type":"metric","attributes":{"name":"Placed Order"}}},"unique_id":"example-order-1","time":"2026-01-01T00:00:00Z","properties":{"order_id":"example-order-1"}}}' AS payload)) ORDER BY status

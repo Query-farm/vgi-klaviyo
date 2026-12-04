@@ -3,9 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: [README.md]
   pull_request:
-    paths-ignore: [README.md]
   workflow_dispatch:
   workflow_call:
 
@@ -43,11 +41,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # template-only:start
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        # template-only:end
         # macOS minutes cost 10x on private repos; add macos-latest here when you need it.
-        # fork-only: os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         transport: [stdio, launch, http]
         exclude:
           - os: windows-latest
@@ -72,13 +67,13 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             # DuckDB can't exec the sh wrappers in bin/ on Windows, so compile
             # the worker and the recipe runner into standalone executables.
-            bun build src/worker.ts --compile --outfile dist/vgi-starter-worker.exe
+            bun build src/worker.ts --compile --outfile dist/vgi-klaviyo-worker.exe
             bun build examples/run.ts --compile --outfile dist/run-recipe.exe
-            WORKER="$(cygpath -m "$PWD/dist/vgi-starter-worker.exe")"
+            WORKER="$(cygpath -m "$PWD/dist/vgi-klaviyo-worker.exe")"
             RECIPES_WORKER="$(cygpath -m "$PWD/dist/run-recipe.exe")"
             HAYBARN_UNITTEST="$PWD/.tools/Scripts/haybarn-unittest.exe"
           else
-            WORKER="$PWD/bin/vgi-starter-worker"
+            WORKER="$PWD/bin/vgi-klaviyo-worker"
             RECIPES_WORKER="$PWD/bin/run-recipe"
             HAYBARN_UNITTEST="$PWD/.tools/bin/haybarn-unittest"
           fi
@@ -97,20 +92,49 @@ jobs:
         run: python3 -c 'import tomllib; print("fail_on=" + tomllib.load(open("vgi-lint.toml", "rb")).get("fail_on", "error"))' >> "$GITHUB_OUTPUT"
       - uses: Query-farm/vgi-lint-check@v2
         with:
-          location: ${{ github.workspace }}/bin/vgi-starter-worker
+          location: ${{ github.workspace }}/bin/vgi-klaviyo-worker
           # Set in vgi-lint.toml, so local runs and CI agree.
           fail-on: ${{ steps.lintcfg.outputs.fail_on }}
           # Set to false if your examples need real credentials or network access.
-          execute: true
+          execute: "false"
 
-  docker:
-    name: Docker image smoke test
-    runs-on: ubuntu-latest
+  release-runtime:
+    name: Extracted release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: bun install --frozen-lockfile
+      - name: Test extracted archive with stock DuckDB and Orchard authentication
+        run: uv run --no-project --python 3.12 --with duckdb==2.0.1 --with cryptography==51.0.1 python ci/package-local.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-proof-${{ matrix.os }}
+          path: |
+            dist/*.verification.json
+            dist/*.sha256
+
+  docker:
+    name: Docker hosted SQL and authentication
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
       - run: docker build -t worker:ci .
-      - name: HTTP /health
-        run: |
-          docker run -d --name smoke -p 8000:8000 worker:ci
-          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/health && exit 0; sleep 1; done
-          docker logs smoke; exit 1
+      - name: Test hosted image with stock DuckDB and Orchard authentication
+        run: uv run --no-project --python 3.12 --with duckdb==2.0.1 --with cryptography==51.0.1 python ci/verify-runtime.py --image worker:ci --report dist/image-proof.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-proof
+          path: dist/image-proof.json

@@ -1,0 +1,211 @@
+# name: test/sql/klaviyo.test
+# description: Klaviyo reads and controlled submissions against a strict offline API
+# group: [klaviyo]
+require vgi
+
+require-env KLAVIYO_WORKER
+
+require-env KLAVIYO_MOCK_API
+
+require-env KLAVIYO_MOCK_API_AUTH
+
+statement ok
+LOAD json;
+
+statement ok
+ATTACH 'klaviyo' (TYPE vgi, LOCATION '{KLAVIYO_WORKER}');
+
+# Local validation works before a credential is installed and makes no API call.
+query TI
+SELECT status, submitted_rows FROM klaviyo.main.import_profiles((SELECT '{"type":"profile","attributes":{"external_id":"customer-1"}}' AS payload)) ORDER BY status;
+----
+dry_run	1
+
+statement ok
+CREATE SECRET klaviyo_fixture (TYPE klaviyo, API_KEY 'test-token', BASE_URL '{KLAVIYO_MOCK_API}');
+
+# Cursor state and credentials must survive each HTTP continuation; first request for every page gets 429.
+query III
+SELECT count(*), count(email), count(DISTINCT external_id) FROM klaviyo.main.profiles(page_size := 2);
+----
+5	4	5
+
+query TT
+SELECT id, strftime(created_at, '%Y-%m-%d') FROM klaviyo.main.profiles(page_size := 1) WHERE id = 'p1';
+----
+p1	2026-01-01
+
+query T
+SELECT json_extract_string(attributes_json, '$.properties.loyalty') FROM klaviyo.main.profiles() WHERE id = 'p5';
+----
+5
+
+query I
+SELECT count(*) FROM klaviyo.main.profiles(filter := 'fixture_empty');
+----
+0
+
+# An empty page with a next cursor must not end the scan.
+query I
+SELECT count(*) FROM klaviyo.main.profiles(filter := 'fixture_empty_page', page_size := 2);
+----
+4
+
+statement error
+SELECT count(*) FROM klaviyo.main.profiles(filter := 'fixture_cross_origin');
+----
+Refusing
+
+statement error
+SELECT count(*) FROM klaviyo.main.profiles(filter := 'fixture_repeat');
+----
+repeated pagination
+
+statement error
+SELECT count(*) FROM klaviyo.main.profiles(page_size := 0);
+----
+<REGEX>:.*
+
+statement error
+SELECT count(*) FROM klaviyo.main.lists(page_size := 11);
+----
+<REGEX>:.*
+
+query TTT
+SELECT id, profile_id, metric_id FROM klaviyo.main.events() ORDER BY id;
+----
+e1	p1	m1
+
+query T
+SELECT organization_name FROM klaviyo.main.accounts;
+----
+Fixture Store
+
+query IIIII
+SELECT (SELECT count(*) FROM klaviyo.main.metrics()), (SELECT count(*) FROM klaviyo.main.lists()), (SELECT count(*) FROM klaviyo.main.segments()), (SELECT count(*) FROM klaviyo.main.flows()), (SELECT count(*) FROM klaviyo.main.campaigns());
+----
+3	3	3	3	3
+
+query TTT
+SELECT name, builder, strftime(created_at, '%Y-%m-%d') FROM klaviyo.main.campaigns() WHERE id = 'campaigns-1';
+----
+campaigns 1	canvas	2026-01-01
+
+query I
+SELECT count(*) FROM klaviyo.main.campaigns(filter := 'equals(archived,false)');
+----
+3
+
+statement error
+SELECT count(*) FROM klaviyo.main.campaigns(filter := 'equals(messages.channel,"email")');
+----
+<REGEX>:.*
+
+query II
+SELECT (SELECT count(*) FROM klaviyo.main.profiles_in_list('list-1', page_size := 2)), (SELECT count(*) FROM klaviyo.main.profiles_in_segment('segment-1', page_size := 2));
+----
+5	5
+
+statement error
+SELECT count(*) FROM klaviyo.main.profiles_in_list('');
+----
+must not be empty
+
+query TT
+SELECT id, status FROM klaviyo.main.profile_import_jobs(job_id := 'job-1');
+----
+job-1	completed
+
+query I
+SELECT count(*) FROM klaviyo.main.profile_import_jobs();
+----
+1
+
+query TTT rowsort
+SELECT id, code, source_pointer FROM klaviyo.main.profile_import_errors('job-1', page_size := 1);
+----
+err-1	invalid	/email
+err-2	invalid	/email
+err-3	invalid	/email
+
+# Explicit mutation request alone is insufficient without the secret write capability.
+statement error
+SELECT status FROM klaviyo.main.import_profiles((SELECT '{"type":"profile","attributes":{"external_id":"customer-1"}}' AS payload), dry_run := false);
+----
+ALLOW_WRITES
+
+statement error
+SELECT status FROM klaviyo.main.import_profiles((SELECT NULL::VARCHAR AS payload));
+----
+non-NULL JSON
+
+statement error
+SELECT status FROM klaviyo.main.import_profiles((SELECT 'not JSON' AS payload));
+----
+JSON object
+
+statement error
+SELECT status FROM klaviyo.main.import_profiles((SELECT '{"type":"profile","attributes":{"external_id":"customer-1","subscriptions":{}}}' AS payload));
+----
+consent
+
+statement error
+SELECT status FROM klaviyo.main.import_profiles((SELECT 'x' AS wrong_column));
+----
+payload column
+
+query II
+SELECT count(*), sum(submitted_rows) FROM klaviyo.main.import_profiles((SELECT json_object('type','profile','attributes',json_object('external_id', 'customer-' || i))::VARCHAR AS payload FROM range(2501) t(i)), batch_size := 1000);
+----
+4	2501
+
+query I
+SELECT count(*) FROM klaviyo.main.import_profiles((SELECT '{"type":"profile","attributes":{"external_id":"customer-1"}}' AS payload WHERE false));
+----
+0
+
+statement ok
+DROP SECRET klaviyo_fixture;
+
+statement ok
+CREATE SECRET klaviyo_wrong_key (TYPE klaviyo, API_KEY 'wrong', BASE_URL '{KLAVIYO_MOCK_API_AUTH}');
+
+statement error
+SELECT count(*) FROM klaviyo.main.profiles();
+----
+401
+
+statement ok
+DROP SECRET klaviyo_wrong_key;
+
+statement ok
+CREATE SECRET klaviyo_writable (TYPE klaviyo, API_KEY 'test-token', BASE_URL '{KLAVIYO_MOCK_API_AUTH}', ALLOW_WRITES true);
+
+query I
+SELECT count(*) FROM klaviyo.main.profiles(page_size := 2);
+----
+5
+
+query TIT
+SELECT status, submitted_rows, job_id FROM klaviyo.main.import_profiles((SELECT '{"type":"profile","attributes":{"external_id":"customer-1"}}' AS payload), dry_run := false);
+----
+accepted	1	job-1
+
+query TIT rowsort
+SELECT status, submitted_rows, job_id FROM klaviyo.main.import_profiles((SELECT json_object('type','profile','attributes',json_object('external_id', 'customer-' || i))::VARCHAR AS payload FROM range(3) t(i)), dry_run := false, batch_size := 2);
+----
+accepted	1	job-1
+accepted	2	job-2
+
+query TIT
+SELECT status, submitted_rows, job_id FROM klaviyo.main.submit_events((SELECT '{"type":"event","attributes":{"profile":{"data":{"type":"profile","attributes":{"external_id":"customer-1"}}},"metric":{"data":{"type":"metric","attributes":{"name":"Placed Order"}}},"unique_id":"order-1","time":"2026-01-01T00:00:00Z","properties":{"order_id":"order-1"}}}' AS payload), dry_run := false);
+----
+accepted	1	NULL
+
+statement error
+SELECT status FROM klaviyo.main.submit_events((SELECT '{"type":"event","attributes":{"unique_id":""}}' AS payload));
+----
+stable unique_id
+
+statement ok
+DROP SECRET klaviyo_writable;

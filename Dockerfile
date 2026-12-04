@@ -8,9 +8,9 @@ FROM oven/bun:1.3-slim
 
 ARG VERSION=0.0.0
 ARG GIT_COMMIT=unknown
-LABEL org.opencontainers.image.title="vgi-starter-worker" \
-      org.opencontainers.image.description="A VGI worker for DuckDB" \
-      org.opencontainers.image.source="https://github.com/Query-farm/vgi-starter-typescript" \
+LABEL org.opencontainers.image.title="vgi-klaviyo-worker" \
+      org.opencontainers.image.description="Klaviyo marketing data, profile imports and commerce events for DuckDB" \
+      org.opencontainers.image.source="https://github.com/Query-farm/vgi-klaviyo" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.licenses="0BSD"
